@@ -51,6 +51,8 @@ let idDoLiderAtual = null; // lider atual do cluster (ainda nao foi eleito)
 let eleicaoEmAndamento = false; // toggle bool de eleiçoes
 let timestampUltimoHeartbeat = Date.now(); //guarda o horario atual em ms
 let filaEscrita = Promise.resolve(); // começa com promessa já escrita e serve como fila de espera
+const ultimoHeartbeatPorNo = {}; // mapa { [noId]: timestamp } para monitorar todos os nos
+const nosInativos = new Set(); // evita repetir o log de no inativo a cada segundo
 
 // Normaliza registros vindos da tabela pedidos do SQLite
 function mapearLinhaParaPedido(linha) {
@@ -73,8 +75,8 @@ function recalcularProximoIdPedido() {
   }
 }
 
-// Cria a tabela pedidos no banco SQLite deste no caso ainda nao exista
-function inicializarTabelaBanco() {
+// Migration idempotente: garante a tabela pedidos no banco SQLite deste no
+function rodarMigration() {
   db.exec(`
     CREATE TABLE IF NOT EXISTS pedidos (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,6 +91,7 @@ function inicializarTabelaBanco() {
 }
 
 function salvarBanco() {  // cria ou sobrescreve os dados na tabela do banco SQLite
+  rodarMigration();
   db.exec("BEGIN");
   try {
     db.prepare("DELETE FROM pedidos").run();
@@ -116,7 +119,7 @@ function salvarBanco() {  // cria ou sobrescreve os dados na tabela do banco SQL
 }
 
 function carregarBanco() {
-  inicializarTabelaBanco();
+  rodarMigration();
 
   // olha se ja existem registros no banco banco_no_<id>.sqlite
   // se existir quer dizer que o servidor ja tem dados de antes
@@ -312,10 +315,22 @@ const servidorTcp = net.createServer((socket) => {
         continue; // se nao der só pula pra proxima linha 
       }
 
-      // lider avisa que ta vivo 
+      // qualquer no avisa que ta vivo via heartbeat
       if (msg.tipo === "HEARTBEAT") {
-        idDoLiderAtual = msg.liderId;
-        timestampUltimoHeartbeat = Date.now();
+        const remetente = msg.de ?? msg.liderId;
+        if (remetente !== undefined && remetente !== null) {
+          ultimoHeartbeatPorNo[remetente] = Date.now();
+          if (nosInativos.has(remetente)) {
+            nosInativos.delete(remetente);
+            console.log(`[No ${idDoNo}] No ${remetente} voltou a ficar ATIVO.`);
+          }
+        }
+
+        // se o heartbeat veio do lider, atualiza o relogio de lideranca
+        if (msg.liderId !== undefined && msg.liderId !== null && remetente === msg.liderId) {
+          idDoLiderAtual = msg.liderId;
+          timestampUltimoHeartbeat = Date.now();
+        }
 
         // outro no pediu eleição
       } else if (msg.tipo === "ELEICAO") {
@@ -335,7 +350,7 @@ const servidorTcp = net.createServer((socket) => {
 
           pedidos = msg.pedidos.map(mapearLinhaParaPedido);
           // atualiza o proximo id de pedido e caso nao venha calcula manual
-          proximoIdPedido = Number(msg.proximoId) || pedidos.length + 1;
+          proximoIdPedido = Number(msg.proximoId ?? msg.proximoIdPedido) || pedidos.length + 1;
           recalcularProximoIdPedido();
           salvarBanco();
         }
@@ -418,12 +433,23 @@ function buscarEstadoAoIniciar() {
   }
 }
 
-setInterval(async () => { // a cada 1s lider avisa que ta funcional  
-  if (idDoLiderAtual === idDoNo) {
-    await broadcastTcp({ tipo: "HEARTBEAT", liderId: idDoNo });
-  } else {
+setInterval(async () => { // a cada 1s todos os nos enviam heartbeat para os vizinhos
+  await broadcastTcp({ tipo: "HEARTBEAT", de: idDoNo, liderId: idDoLiderAtual });
+
+  const agora = Date.now();
+
+  // verifica se algum vizinho conhecido ficou inativo (> 3s sem heartbeat)
+  for (const [noIdStr, ultimoTs] of Object.entries(ultimoHeartbeatPorNo)) {
+    const noId = Number(noIdStr);
+    if (agora - ultimoTs > 3000 && !nosInativos.has(noId)) {
+      nosInativos.add(noId);
+      console.log(`[No ${idDoNo}] No ${noId} detectado como INATIVO (>3000ms sem heartbeat).`);
+    }
+  }
+
+  if (idDoLiderAtual !== idDoNo) {
     // se esse no nao for lider ele verifica quando foi o ultimo sinal do lider 
-    const semSinalHaMs = Date.now() - timestampUltimoHeartbeat;
+    const semSinalHaMs = agora - timestampUltimoHeartbeat;
 
     // se foi mais de 3s avisa que o lider morreu 
     // e solicita eleição
@@ -503,7 +529,8 @@ const servidorHttp = http.createServer(async (req, res) => {
       ehLider: idDoLiderAtual === idDoNo,
       totalPedidos: pedidos.length,
       proximoIdPedido,
-      bancoLocal: arquivoBanco
+      bancoLocal: arquivoBanco,
+      nosInativos: Array.from(nosInativos)
     });
   }
 
@@ -543,6 +570,7 @@ const servidorHttp = http.createServer(async (req, res) => {
       // monta novo pedido e coloca ele na fila  
       let novoPedido;
       await executarNaFilaDeEscrita(async () => {
+        rodarMigration(); // lider garante a migration do banco antes de gravar o pedido
         const idGerado = proximoIdPedido++; // gera o id e ja avanca proximoIdPedido para o proximo pedido
         novoPedido = {
           id: idGerado,
@@ -693,6 +721,21 @@ const servidorHttp = http.createServer(async (req, res) => {
   return responderJson(res, 404, { erro: "Rota nao encontrada." });
 
 });
+
+// Log e encerramento limpo ao interromper o no (Ctrl + C / SIGTERM)
+function encerrarNo(sinal) {
+  console.log(`\n[No ${idDoNo}] Interrupcao detectada (${sinal}). Encerrando no...`);
+  try {
+    servidorHttp.close();
+    servidorTcp.close();
+    db.close();
+  } catch (_) {}
+  console.log(`[No ${idDoNo}] Servidor e banco ${arquivoBanco} encerrados.`);
+  process.exit(0);
+}
+
+process.on("SIGINT", () => encerrarNo("SIGINT"));
+process.on("SIGTERM", () => encerrarNo("SIGTERM"));
 
 servidorTcp.listen(tcpPort, "0.0.0.0", () => {
   console.log(`[No ${idDoNo}] Escutando TCP interno na porta ${tcpPort}`);
