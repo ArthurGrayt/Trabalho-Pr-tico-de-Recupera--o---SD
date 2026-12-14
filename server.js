@@ -1,0 +1,648 @@
+
+
+const http = require("http"); // vai cuidar das requisições REST dos clientes
+const net = require("net"); // comunicação via sockets entre servidores
+const fs = require("fs"); // ler e gravar bd
+
+
+// função para percorrer cada argumento que começa com -- tira o
+//  -- e divide no sinal de =  (id = 2 --> separa em chave id e valor 2 )
+// e monta objeto com isso 
+function lerArgs() {
+  const args = {};
+  for (const item of process.argv.slice(2)) { // para nao pegar o "node server.js "
+    if (item.startsWith("--")) {
+      const [chave, valor] = item.slice(2).split("=");
+      args[chave] = valor;
+    }
+  }
+  return args;
+}
+
+const args = lerArgs();
+const idDoNo = Number(args.id); // pego o id do args e transforma em numero
+const httpPort = Number(args.httpPort); // pega a porta que passei no terminal e converte pra numero
+const tcpPort = Number(args.tcpPort); // pega a porta que passei no terminal e converte pra numero); //
+
+// monta a lista de vizinhos a partir de --peers=host:porta,host:porta
+// o orquestrador usa esse mesmo parametro para incluir o monitor de heartbeat
+const nosVizinhos = String(args.peers || "")
+  .split(",")
+  .map((item) => item.trim())
+  .filter(Boolean)
+  .map((item) => {
+    const [host, porta] = item.split(":");
+    return { host, port: Number(porta) };
+  })
+  .filter((peer) => peer.host && Number.isFinite(peer.port) && peer.port > 0);
+
+// monta o nome do arquivo do bd do servidor ex: id = 1 --> pedidos_node_1.json
+const arquivoBanco = `pedidos_node_${idDoNo}.json`;
+
+
+
+let pedidos = []; //array de pedidos do servidor 
+let proximoIdPedido = 1; // prox num de um pedido,pra n repetir ids
+let idDoLiderAtual = null; // lider atual do cluster (ainda nao foi eleito)
+let eleicaoEmAndamento = false; // toggle bool de eleiçoes
+let timestampUltimoHeartbeat = Date.now(); //guarda o horario atual em ms
+let filaEscrita = Promise.resolve(); // começa com promessa já escrita e serve como fila de espera
+
+
+
+function salvarBanco() {  // cria ou sobrescreve o arquivo do banco 
+
+  fs.writeFileSync(
+    arquivoBanco,
+    // transforma o objeto js  (pedidos e o proximo id) em texto json
+    JSON.stringify({ pedidos, proximoIdPedido }, null, 2),
+    // null -> pra n filtrar ou alterar nada e 2 é espaço de recuo
+    "utf8"
+  );
+}
+
+
+function carregarBanco() {
+  if (fs.existsSync(arquivoBanco)) { // olha se ja existe o bd pedidos_node <id>.json
+
+    // se existir quer dizer que o servidorja foi tem dados de antes 
+    // vamos ler ele com o fs.readFileSync e transformar o json em objeto com o parse
+    // recuperando os pedidos e o proximo id de de pedido
+
+    //abre o arquivo do banco e le o texto 
+    const conteudo = fs.readFileSync(arquivoBanco, "utf8");
+    // pega o json de conteudo e transforma em obj js 
+    const dados = JSON.parse(conteudo);
+
+    // ve se a prop pedidos é array e se for recebe ,se n recebe array vazio
+    pedidos = Array.isArray(dados.pedidos) ? dados.pedidos : [];
+
+    // recupera o numero do proximo pedido
+    proximoIdPedido = Number(dados.proximoId) || 1;
+    console.log(`[No ${idDoNo}] Banco carregado com ${pedidos.length} pedido(s).`);
+
+    // se n existir ele cria um com a funcao de salvar banco
+  } else {
+    salvarBanco();
+    console.log(`[No ${idDoNo}] Novo banco criado em ${arquivoBanco}.`);
+  }
+}
+
+function executarNaFilaDeEscrita(fn) {
+
+  // pega a promessa da ponta da filaEscrita  
+  // e agenda outra escrita pra rodar assim qprimeia o utra acabar
+  filaEscrita = filaEscrita.then(fn, fn);
+  return filaEscrita;
+}
+
+
+// pra enviar msg para um  servidor especifico
+function enviarTcp(peer, mensagem) {
+  return new Promise((resolve) => {
+
+    // cria um canal de rede TCP para falar com outro processo 
+    const socket = new net.Socket();
+    socket.setTimeout(1000); // timeout de 2s pra nao travar 
+
+    // tenta conectar com vizinho (host e port)
+    socket.connect(peer.port, peer.host, () => {
+      // transforma obj js em txt json  e usa /n pra marcar onde termina a msg
+      socket.write(JSON.stringify(mensagem) + "\n"); //
+      socket.end(); // fecha o socket 
+      resolve(true); // avisa que deu certo 
+    });
+
+    // se der timeout ou errro fecha o socket forçadamente  com o resolve(false)
+    socket.on("timeout", () => {
+      socket.destroy();
+      resolve(false);
+    });
+
+    socket.on("error", () => {
+      socket.destroy();
+      resolve(false);
+    });
+  });
+}
+
+
+// funcao pra mandar msg pra todos 
+async function broadcastTcp(mensagem) {
+  // mapeia os vizinhos e envia mensagem pra todos 
+  // manda tudo simultaneamente e espera terminar 
+  await Promise.all(nosVizinhos.map((peer) => enviarTcp(peer, mensagem)));
+}
+
+// copia o estado do lider pros seguidores
+async function replicarEstadoParaSeguidores() {
+  if (idDoLiderAtual !== idDoNo) return; // garante que so o lider atual mande sync
+  await broadcastTcp({ // manda mensagem com lista de pedidos ,prox id 
+    tipo: "SYNC",
+    de: idDoNo,
+    idDoLiderAtual,
+    pedidos,
+    proximoIdPedido
+  });
+}
+
+
+async function iniciarEleicao() {
+  if (eleicaoEmAndamento) return;
+
+  // retornar estado de eleicao true pra nao ter mais de uma nunca
+  eleicaoEmAndamento = true;
+  console.log(`[No ${idDoNo}] Iniciando eleicao de lider...`);
+
+  // ainda nao sabe se tem algum no com id maior que esse
+  let algumMaiorRespondeu = false;
+
+  for (const peer of nosVizinhos) {
+    // pede resposta dos outros nós e espera responderem
+    const resposta = await pedirRespostaEleicao(peer);
+    // a resposta vai ser uma msg de voto ou null 
+
+    // se algum nó de id maior responder ele vira o lider 
+    if (resposta && resposta.id > idDoNo) {
+      algumMaiorRespondeu = true;
+    }
+  }
+
+  // se ninguem maior responder o no atual vira lider
+  if (!algumMaiorRespondeu) {
+    idDoLiderAtual = idDoNo;
+    eleicaoEmAndamento = false; // eleicao acabou 
+    console.log(`[No ${idDoNo}] Assumi a lideranca.`);
+    //avisa todo mundo que ele foi eleito 
+    await broadcastTcp({
+      tipo: "VITORIA",
+      liderId: idDoNo,
+      pedidos,
+      proximoIdPedido
+    });
+  } else { // caso um no maior responda 
+    setTimeout(() => { // espera um tempo pra ele responder 
+      eleicaoEmAndamento = false; // eleicao terminada
+      // se ninguem se elegeu puxa outra eleição
+      if (idDoLiderAtual === idDoNo || idDoLiderAtual === null) {
+        iniciarEleicao();
+      }
+    }, 1500);
+  }
+}
+
+
+function pedirRespostaEleicao(peer) {
+  return new Promise((resolve) => {
+    // cria um conexao com outro no 
+    const socket = new net.Socket();
+    let respondeu = false;
+    socket.setTimeout(800); //timeout pra esperar voto dele 
+
+    // conecta a outro no pela port e host 
+    socket.connect(peer.port, peer.host, () => {
+      // avisa que tá rolando eleição 
+      socket.write(JSON.stringify({ tipo: "ELEICAO", de: idDoNo }) + "\n");
+    });
+
+    // escute os dados vindos de outro no 
+    socket.on("data", (chunk) => {
+
+      // converte dados em textos,quebra de linha e remoçao de linhas vazias
+      const linhas = chunk.toString("utf8").split("\n").filter(Boolean);
+
+      // itera pelas linhas 
+      for (const linha of linhas) {
+        try {
+          // ve se o  nó respondeu que confirma a eleição 
+          const msg = JSON.parse(linha);
+          if (msg.tipo === "OK_ELEICAO") {
+            respondeu = true; // no respondeu 
+            socket.destroy(); //fecha o socket 
+            resolve(msg); // resolve a promessa de mensagem de confirmação  
+            return;
+          }
+        } catch (_) { }
+      }
+    });
+
+    // se der erro ou demorar demais a responder 
+    socket.on("timeout", () => {
+      socket.destroy();
+      if (!respondeu) resolve(null);
+    });
+
+    socket.on("error", () => {
+      socket.destroy();
+      if (!respondeu) resolve(null);
+    });
+  });
+}
+
+// servidor ouvindo outro nos 
+const servidorTcp = net.createServer((socket) => {
+
+  // guarda txt incompleto 
+  let buffer = "";
+
+  // roda sempre que chegam dados 
+  socket.on("data", (chunk) => {
+
+    // junta os bytes novos convertidos em txt aos que já tavam no buffer
+    buffer += chunk.toString("utf8");
+    const linhas = buffer.split("\n"); // quebra de linhas 
+    buffer = linhas.pop(); // tira o ultimo elemento do array e devolve pro buffer
+    // se veio inteira é /n e se nao guarda e espera o resto
+
+    // lendo as linhas 
+    for (const linha of linhas) {
+      // pula linha em braanco 
+      if (!linha.trim()) continue;
+      let msg;
+      try { // tenta passsar o texto json para um obj msg
+        msg = JSON.parse(linha);
+      } catch (_) {
+        continue; // se nao der só pula pra proxima linha 
+      }
+
+      // lider avisa que ta vivo 
+      if (msg.tipo === "HEARTBEAT") {
+        idDoLiderAtual = msg.liderId;
+        timestampUltimoHeartbeat = Date.now();
+
+        // outro no pediu eleição
+      } else if (msg.tipo === "ELEICAO") {
+        socket.write(JSON.stringify({ tipo: "OK_ELEICAO", id: idDoNo }) + "\n");
+        iniciarEleicao();
+
+        // outro no venceu a eleicao 
+      } else if (msg.tipo === "VITORIA") {
+        idDoLiderAtual = msg.liderId;
+        eleicaoEmAndamento = false;
+        timestampUltimoHeartbeat = Date.now();
+        console.log(`[No ${idDoNo}] Novo lider reconhecido: No ${idDoLiderAtual}.`);
+
+        // se a lista de pedidos do obj msg enviado pelo lider for um array e tiver pelo menos 1 item
+        // e se esse no tiver uma lista vazia -> pegamos os pedidos do lider  
+        if (Array.isArray(msg.pedidos) && msg.pedidos.length > 0 && pedidos.length === 0) {
+
+          pedidos = msg.pedidos;
+          // atualiza o proximo id de pedido e caso nao venha calcula manual
+          proximoIdPedido = Number(msg.proximoId) || pedidos.length + 1;
+          salvarBanco();
+        }
+
+        // Lider mandou o estado oficial dos pedidos 
+      } else if (msg.tipo === "SYNC") {
+        idDoLiderAtual = msg.liderId; // atualizamos o lider nesse nó 
+        timestampUltimoHeartbeat = Date.now();
+
+        // atualizamos os pedidos e o proximo num 
+        pedidos = Array.isArray(msg.pedidos) ? msg.pedidos : [];
+        proximoIdPedido = Number(msg.proximoId) || 1;
+        salvarBanco();
+
+        console.log(`[No ${idDoNo}] Sincronizado com lider No ${idDoLiderAtual} (${pedidos.length} pedido(s)).`);
+
+        // um no novo entrou ou voltou a ficar online e pediu o estado atual 
+      } else if (msg.tipo === "PEDIR_SYNC") {
+        if (idDoLiderAtual === idDoNo) { // se esse no for lider ele responde 
+          socket.write(
+            JSON.stringify({
+              tipo: "SYNC",
+              de: idDoNo,
+              idDoLiderAtual,
+              pedidos,
+              proximoIdPedido
+            }) + "\n"
+          );
+        }
+      }
+    }
+  });
+});
+
+// funcao pra pedir dados ao lider quando o no liga ou retorna de queda 
+function buscarEstadoAoIniciar() {
+
+  // conecta com os outros nos 
+  for (const peer of nosVizinhos) {
+    const socket = new net.Socket();
+    socket.setTimeout(800);
+
+    // envia pedido de sync  
+    socket.connect(peer.port, peer.host, () => {
+      socket.write(JSON.stringify({ tipo: "PEDIR_SYNC", de: idDoNo }) + "\n");
+    });
+
+    // o lider atual vai responder ele 
+
+
+    // quebra de linhas 
+    socket.on("data", (chunk) => {
+      const linhas = chunk.toString("utf8").split("\n").filter(Boolean);
+      for (const linha of linhas) {
+        try {
+          // pego o json e transformo em obj js msg
+          const msg = JSON.parse(linha);
+          if (msg.tipo === "SYNC" && Array.isArray(msg.pedidos)) {
+            idDoLiderAtual = msg.liderId;
+            timestampUltimoHeartbeat = Date.now();
+            pedidos = msg.pedidos;
+            proximoIdPedido = Number(msg.proximoId) || 1;
+            salvarBanco();
+            console.log(`[No ${idDoNo}] Recuperacao concluida via No ${idDoLiderAtual}.`);
+          }
+        } catch (_) { }
+      }
+      socket.destroy(); // fecho a conexao 
+    });
+
+    // se ninguem responder ou responder erro eu fecho a conexao
+    socket.on("timeout", () => socket.destroy());
+    socket.on("error", () => socket.destroy());
+  }
+}
+
+setInterval(async () => { // a cada 1s lider avisa que ta funcional  
+  if (idDoLiderAtual === idDoNo) {
+    await broadcastTcp({ tipo: "HEARTBEAT", liderId: idDoNo });
+  } else {
+    // se esse no nao for lider ele verifica quando foi o ultimo sinal do lider 
+    const semSinalHaMs = Date.now() - timestampUltimoHeartbeat;
+
+    // se foi mais de 3s avisa que o lider morreu 
+    // e solicita eleição
+    if (semSinalHaMs > 3000) {
+      console.log(`[No ${idDoNo}] Sem heartbeat do lider (${semSinalHaMs}ms).`);
+      iniciarEleicao();
+    }
+  }
+}, 1000);
+
+
+function lerCorpoJson(req) { // le o body do json 
+  return new Promise((resolve, reject) => { // retorna promessa de leitura 
+    let raw = "";
+    // vai convertendo os pedaços aos poucos em texxto 
+    req.on("data", (chunk) => {
+      raw += chunk.toString("utf8");
+    });
+
+    // quando acaba de receber tudo 
+    req.on("end", () => {
+      if (!raw.trim()) { // se veio vazio 
+        resolve({}); // retorna obj vazio 
+        return;
+      }
+      try { // tenta transformar em json 
+        resolve(JSON.parse(raw)); // se deu certo retornar o obj 
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on("error", reject); // se deu errado rejeita a promessa
+
+  });
+}
+
+
+// padrozina as respostas em json
+// res obj de resposta http, 
+// statuscode :codigo http ( ex: 200 (ok))
+// payload o obj ou array js que ira virar texto json 
+function responderJson(res, statusCode, payload) {
+  res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(payload)); // encerra conexao e escreve o corpo da resposta 
+}
+
+// cria o servidor 
+//  req-> requisicao do cliente,
+// res -> resposta(obj)
+// async -> pra ser assincrona e dar pra usar await
+const servidorHttp = http.createServer(async (req, res) => {
+  // libera o painel servido em outra origem (ex: http://localhost:8080)
+  // sao apenas cabecalhos HTTP, a logica distribuida continua igual
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  // monta a url usando host da req ou entao localhost de fallback
+  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  // guarda na const o metodo http da req (ex:post)
+  const metodo = req.method;
+  const pathname = url.pathname; // caminho da rota
+
+  // se for get pra rota /status 
+  if (metodo === "GET" && pathname === "/status") {
+    return responderJson(res, 200, {
+      noId: idDoNo,
+      idDoLiderAtual,
+      eleicaoEmAndamento,
+      ehLider: idDoLiderAtual === idDoNo,
+      totalPedidos: pedidos.length,
+      proximoIdPedido
+    });
+  }
+
+  // se for get pra rota /pedidos 
+  if (metodo === "GET" && pathname === "/pedidos") {
+    return responderJson(res, 200, {
+      noId: idDoNo,
+      idDoLiderAtual,
+      pedidos
+    });
+  }
+  // verifica se e o lider 
+  if (metodo === "POST" && pathname === "/pedidos") {
+    // somente o lider pode criar pedidos em outros nos 
+    if (idDoLiderAtual !== idDoNo) {
+      return responderJson(res, 409, {
+        erro: "Este no nao e o lider atual.",
+        noId: idDoNo,
+        idDoLiderAtual
+      });
+    }
+
+    try {
+      // pega o corpo do json e extrai cliente,item e qtde
+      const body = await lerCorpoJson(req);
+      const cliente = String(body.cliente || "").trim();
+      const item = String(body.item || "").trim();
+      const quantidade = Number(body.quantidade ?? 1); // se n vier ,padrão é 1
+
+      // se cliente,item ou numero forem  0 ou menor retorna erro 
+      if (!cliente || !item || !Number.isFinite(quantidade) || quantidade <= 0) {
+        return responderJson(res, 400, {
+          erro: "Informe cliente, item e quantidade maior que zero."
+        });
+      }
+
+      // monta novo pedido e coloca ele na fila  
+      let novoPedido;
+      await executarNaFilaDeEscrita(async () => {
+        novoPedido = {
+          id: proximoIdPedido++,
+          cliente,
+          item,
+          quantidade,
+          status: "CRIADO",
+          criadoEm: new Date().toISOString()
+        };
+        // adiciona nos pedidos e salva no banco
+        pedidos.push(novoPedido);
+        salvarBanco();
+        // sicroniza com os nos seguidores 
+        await replicarEstadoParaSeguidores();
+      });
+
+      return responderJson(res, 201, {
+        mensagem: "Pedido criado com sucesso.",
+        pedido: novoPedido,
+        liderId: idDoNo
+      });
+    } catch (_) {
+      // caso o json do cliente seja invalido 
+      return responderJson(res, 400, { erro: "JSON invalido no corpo da requisicao." });
+    }
+  }
+
+  const matchPedido = pathname.match(/^\/pedidos\/(\d+)$/);
+  // verifica se o caminho tem o padrao /pedidos/1 
+  // e captura numero na const 
+
+  // verifica se é o lider,somente lider escreve
+  if (metodo === "PUT" && matchPedido) {
+    if (idDoLiderAtual !== idDoNo) {
+      return responderJson(res, 409, {
+        erro: "Este no nao e o lider atual.",
+        noId: idDoNo,
+        idDoLiderAtual
+      });
+    }
+
+    const idAlvo = Number(matchPedido[1]);
+    // pega numero de pedido,passa pra num e guarda na const 
+
+    try { // validacao do json 
+      const body = await lerCorpoJson(req);
+      let pedidoAtualizado = null;
+      let naoEncontrado = false;
+
+      // coloca alteracao na fila de escrita do lider 
+      await executarNaFilaDeEscrita(async () => {
+        // ve no array pedidos se a posicao do elemento é igual ao idAlvo 
+        const indice = pedidos.findIndex((p) => p.id === idAlvo);
+        if (indice === -1) {  // ve se o pedido com idAlvo nao foi encontrado 
+          naoEncontrado = true; // marca que nao achou pra voltar erro 404 dps 
+          return;
+        }
+
+        const atual = pedidos[indice]; // guarda em atual o pedido original dessa posicao no array
+        const proximoStatus = // define novo status do pedido 
+          typeof body.status === "string" && body.status.trim() // ve se o status do body foi enviado como txt e nao esta vazio
+            ? body.status.trim().toUpperCase()
+            : atual.status; // se nao tem status valido usamos o que ja ta 
+
+        const proximaQuantidade =  // se cliente mandou qtde no body convertemos pra num
+          // se nao mantemos a atual 
+          body.quantidade !== undefined ? Number(body.quantidade) : atual.quantidade;
+
+        //verifica se a qtde é valida  
+        if (!Number.isFinite(proximaQuantidade) || proximaQuantidade <= 0) {
+          throw new Error("QUANTIDADE_INVALIDA");
+        }
+
+        //montagem do obj que vai substituir o pedido antigo 
+        pedidoAtualizado = {
+          ...atual,
+          status: proximoStatus,
+          quantidade: proximaQuantidade,
+          atualizadoEm: new Date().toISOString()
+        };
+
+        // substitui o item antigo pelo novo 
+        pedidos[indice] = pedidoAtualizado;
+        salvarBanco();
+        await replicarEstadoParaSeguidores();
+      });
+
+      //verifica se o pedido nao existia 
+      if (naoEncontrado) {
+        return responderJson(res, 404, { erro: `Pedido ${idAlvo} nao encontrado.` });
+      }
+
+
+      return responderJson(res, 200, {
+        mensagem: "Pedido atualizado com sucesso.",
+        pedido: pedidoAtualizado,
+        liderId: idDoNo
+      });
+
+      // retorno de erros 
+    } catch (err) {
+      if (err && err.message === "QUANTIDADE_INVALIDA") {
+        return responderJson(res, 400, { erro: "Quantidade deve ser maior que zero." });
+      }
+      return responderJson(res, 400, { erro: "JSON invalido no corpo da requisicao." });
+    }
+  }
+
+  if (metodo === "DELETE" && matchPedido) {
+    if (idDoLiderAtual !== idDoNo) {
+      return responderJson(res, 409, {
+        erro: "Este no nao e o lider atual.",
+        noId: idDoNo,
+        idDoLiderAtual
+      });
+    }
+
+    const idAlvo = Number(matchPedido[1]);
+    let pedidoRemovido = null;
+
+    await executarNaFilaDeEscrita(async () => {
+      const indice = pedidos.findIndex((p) => p.id === idAlvo);
+      if (indice === -1) {
+        return;
+      }
+
+      [pedidoRemovido] = pedidos.splice(indice, 1);
+      salvarBanco();
+      await replicarEstadoParaSeguidores();
+    });
+
+    if (!pedidoRemovido) {
+      return responderJson(res, 404, { erro: `Pedido ${idAlvo} nao encontrado.` });
+    }
+
+    return responderJson(res, 200, {
+      mensagem: "Pedido removido com sucesso.",
+      pedido: pedidoRemovido,
+      liderId: idDoNo
+    });
+  }
+
+  // se a req não bater com nenhuma dos ifs
+  return responderJson(res, 404, { erro: "Rota nao encontrada." });
+
+});
+
+servidorTcp.listen(tcpPort, "0.0.0.0", () => {
+  console.log(`[No ${idDoNo}] Escutando TCP interno na porta ${tcpPort}`);
+
+  servidorHttp.listen(httpPort, "0.0.0.0", () => {
+    console.log(`[No ${idDoNo}] API HTTP rodando em http://localhost:${httpPort}`);
+    buscarEstadoAoIniciar();
+    setTimeout(() => {
+      if (idDoLiderAtual === null) {
+        iniciarEleicao();
+      }
+    }, 300);
+  });
+});
+
