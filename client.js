@@ -1,160 +1,187 @@
-// Importa o modulo nativo http para enviar requisicoes REST aos servidores
 const http = require("http");
 
-// Lista das portas HTTP dos servidores (--httpPort de cada no do cluster)
-// Tenta nesta ordem ate algum no responder como lider
 const portasServidores = [3001, 3002, 3003];
 
-// Funcao auxiliar que executa uma requisicao HTTP para uma porta especifica
-// porta: porta http do no | metodo: verbo http | caminho: rota (ex: /pedidos) | corpo: objeto js que vira json
 function requisicaoHttp(porta, metodo, caminho, corpo) {
-  // Retorna uma Promise com o status HTTP e os dados da resposta
   return new Promise((resolve, reject) => {
-    // Converte o objeto do corpo para string JSON se ele existir
     const corpoJson = corpo ? JSON.stringify(corpo) : null;
-    // Configura os parametros da requisicao HTTP
+    const headers = {};
+
+    if (corpoJson) {
+      headers["Content-Type"] = "application/json";
+      headers["Content-Length"] = Buffer.byteLength(corpoJson);
+    }
+
     const opcoes = {
       hostname: "localhost",
       port: porta,
       path: caminho,
       method: metodo,
-      headers: {
-        "Content-Type": "application/json; charset=utf-8"
-      }
+      headers
     };
 
-    // Se houver corpo JSON, adiciona o cabecalho Content-Length em bytes
-    if (corpoJson) {
-      opcoes.headers["Content-Length"] = Buffer.byteLength(corpoJson);
-    }
-
-    // Cria e envia a requisicao HTTP
     const req = http.request(opcoes, (res) => {
       let texto = "";
-      // Acumula os pedacos da resposta recebida do servidor
-      res.on("data", (chunk) => (texto += chunk));
-      // Quando a resposta termina de chegar
+      res.on("data", (chunk) => {
+        texto += chunk.toString("utf8");
+      });
       res.on("end", () => {
+        let dados = texto;
         try {
-          // Tenta converter o texto da resposta em objeto JSON
-          resolve({ statusCode: res.statusCode, dados: JSON.parse(texto || "{}") });
-        } catch (_) {
-          // Se nao for JSON valido, retorna o texto bruto
-          resolve({ statusCode: res.statusCode, dados: texto });
-        }
+          dados = JSON.parse(texto);
+        } catch (_) {}
+        resolve({ statusCode: res.statusCode, dados, porta });
       });
     });
 
-    // Rejeita a Promise em caso de erro de conexao (ex: servidor desligado)
     req.on("error", reject);
-    // Escreve o corpo JSON na requisicao caso exista
-    if (corpoJson) req.write(corpoJson);
-    // Finaliza o envio da requisicao
+
+    if (corpoJson) {
+      req.write(corpoJson);
+    }
     req.end();
   });
 }
 
-// Tenta enviar a requisicao percorrendo as portas conhecidas ate obter resposta valida
 async function enviarComFallback(metodo, caminho, corpo) {
-  // Guarda o ultimo erro para exibir caso nenhum servidor responda
   let ultimoErro = null;
 
-  // Testa cada porta da lista em ordem
   for (const porta of portasServidores) {
     try {
-      // Faz a chamada HTTP na porta atual
       const resposta = await requisicaoHttp(porta, metodo, caminho, corpo);
-      // 409 = o no respondeu, mas nao e o lider atual: tenta o proximo no
       if (resposta.statusCode !== 409) {
-        return { porta, ...resposta };
+        return resposta;
       }
-      ultimoErro = new Error(
-        `No da porta ${porta} nao e o lider atual.`
-      );
     } catch (err) {
-      // Salva o erro e tenta a proxima porta
       ultimoErro = err;
     }
   }
 
-  // Se todas as portas falharam, lanca erro
   throw ultimoErro || new Error("Nenhum servidor disponivel no momento.");
 }
 
-// Funcao principal que interpreta o comando digitado no terminal
+async function simularClienteIndependente(nomeCliente, item, quantidade, novoStatus) {
+  console.log(`[${nomeCliente}] Iniciando operacoes...`);
+
+  const criacao = await enviarComFallback("POST", "/pedidos", {
+    cliente: nomeCliente,
+    item,
+    quantidade
+  });
+
+  const pedidoCriado = criacao.dados && criacao.dados.pedido;
+  if (!pedidoCriado) {
+    console.log(`[${nomeCliente}] Falha ao criar pedido (HTTP ${criacao.statusCode}).`);
+    return;
+  }
+
+  console.log(
+    `[${nomeCliente}] Pedido #${pedidoCriado.id} criado no lider (porta ${criacao.porta}, HTTP ${criacao.statusCode}).`
+  );
+
+  if (novoStatus) {
+    const atualizacao = await enviarComFallback("PUT", `/pedidos/${pedidoCriado.id}`, {
+      status: novoStatus,
+      quantidade: quantidade + 1
+    });
+    console.log(
+      `[${nomeCliente}] Pedido #${pedidoCriado.id} atualizado para ${novoStatus} (HTTP ${atualizacao.statusCode}).`
+    );
+  }
+
+  const consulta = await enviarComFallback("GET", "/pedidos");
+  const total = Array.isArray(consulta.dados.pedidos) ? consulta.dados.pedidos.length : 0;
+  console.log(
+    `[${nomeCliente}] Consulta concluida na porta ${consulta.porta} (${total} pedido(s) no cluster).`
+  );
+}
+
 async function executarComando() {
-  // Extrai os argumentos passados apos "node client.js"
   const [, , comando, arg1, arg2, arg3] = process.argv;
 
-  // Comando: node client.js criar <cliente> <item> <quantidade>
+  if (comando === "status") {
+    const resp = await enviarComFallback("GET", "/status");
+    console.log("Status:", resp.statusCode, resp.dados);
+    return;
+  }
+
+  if (comando === "listar") {
+    const resp = await enviarComFallback("GET", "/pedidos");
+    console.log("Pedidos:", resp.statusCode, JSON.stringify(resp.dados, null, 2));
+    return;
+  }
+
   if (comando === "criar") {
-    const resposta = await enviarComFallback("POST", "/pedidos", {
-      cliente: arg1 || "Cliente padrao",
-      item: arg2 || "Produto padrao",
-      quantidade: Number(arg3) || 1
+    const cliente = arg1 || "Cliente Padrao";
+    const item = arg2 || "Produto";
+    const quantidade = Number(arg3 || 1);
+    const resp = await enviarComFallback("POST", "/pedidos", {
+      cliente,
+      item,
+      quantidade
     });
-    console.log("Resposta:", JSON.stringify(resposta, null, 2));
-  } else if (comando === "listar") {
-    // Comando: node client.js listar
-    const resposta = await enviarComFallback("GET", "/pedidos");
-    console.log("Resposta:", JSON.stringify(resposta, null, 2));
-  } else if (comando === "atualizar") {
-    // Comando: node client.js atualizar <id> <status> <quantidade>
-    // O servidor so aceita status e quantidade no PUT (item nao e alterado)
-    const idAlvo = Number(arg1);
+    console.log("Criacao:", resp.statusCode, resp.dados);
+    return;
+  }
+
+  if (comando === "atualizar") {
+    const id = arg1;
     const corpo = {};
     if (arg2) corpo.status = arg2;
     if (arg3 !== undefined) corpo.quantidade = Number(arg3);
-    const resposta = await enviarComFallback("PUT", `/pedidos/${idAlvo}`, corpo);
-    console.log("Resposta:", JSON.stringify(resposta, null, 2));
-  } else if (comando === "excluir") {
-    // Comando: node client.js excluir <id>
-    const idAlvo = Number(arg1);
-    const resposta = await enviarComFallback("DELETE", `/pedidos/${idAlvo}`);
-    console.log("Resposta:", JSON.stringify(resposta, null, 2));
-  } else if (comando === "status") {
-    // Comando: node client.js status (mostra lider, eleicao e total de pedidos do no)
-    const resposta = await enviarComFallback("GET", "/status");
-    console.log("Resposta:", JSON.stringify(resposta, null, 2));
-  } else if (comando === "concorrente") {
-    // Comando: node client.js concorrente <quantidadeRequisicoes> (Requisito 7)
-    const total = Number(arg1) || 10;
-    // Array que vai armazenar todas as Promises disparadas em paralelo
-    const tarefas = [];
+    const resp = await enviarComFallback("PUT", `/pedidos/${id}`, corpo);
+    console.log("Atualizacao:", resp.statusCode, resp.dados);
+    return;
+  }
 
-    // Cria "total" requisicoes POST sem esperar uma terminar antes de lancar a outra
+  if (comando === "excluir") {
+    const id = arg1;
+    const resp = await enviarComFallback("DELETE", `/pedidos/${id}`);
+    console.log("Exclusao:", resp.statusCode, resp.dados);
+    return;
+  }
+
+  if (comando === "concorrente") {
+    const total = Number(arg1 || 5);
+    const tarefas = [];
     for (let i = 1; i <= total; i++) {
       tarefas.push(
         enviarComFallback("POST", "/pedidos", {
-          cliente: `Cliente concorrente #${i}`,
-          item: `Pedido concorrente #${i}`,
+          cliente: `Cliente-Concorrente-${i}`,
+          item: `Item-${i}`,
           quantidade: i
         })
       );
     }
-
-    // Aguarda todas as requisicoes simultaneas concluirem
     const resultados = await Promise.all(tarefas);
-    console.log(`Concluidas ${resultados.length} requisicoes simultaneas.`);
-    // Mostra o resumo de cada resposta obtida (noId/liderId vem do server.js)
-    for (const resultado of resultados) {
-      console.log(
-        `- No ${resultado.dados?.noId ?? "?"} | Porta ${resultado.porta} | Status ${resultado.statusCode} | Pedido ${resultado.dados?.pedido?.id ?? "-"}`
-      );
-    }
-  } else {
-    // Exibe a lista de comandos caso nenhum comando valido seja informado
-    console.log("Comandos disponiveis:");
-    console.log("  node client.js criar <cliente> <item> <quantidade>");
-    console.log("  node client.js listar");
-    console.log("  node client.js atualizar <id> <status> <quantidade>");
-    console.log("  node client.js excluir <id>");
-    console.log("  node client.js status");
-    console.log("  node client.js concorrente <quantidadeRequisicoes>");
+    resultados.forEach((r, idx) => {
+      const id = r.dados && r.dados.pedido ? r.dados.pedido.id : null;
+      console.log(`Requisicao ${idx + 1}: HTTP ${r.statusCode} | Pedido ID=${id}`);
+    });
+    return;
   }
+
+  if (comando === "multiplos") {
+    console.log("=== Simulando 3 clientes independentes em paralelo ===");
+    await Promise.all([
+      simularClienteIndependente("Cliente-1", "Teclado Mecanico", 1, "CONFIRMADO"),
+      simularClienteIndependente("Cliente-2", "Mouse Gamer", 2, null),
+      simularClienteIndependente("Cliente-3", "Monitor 24pol", 1, "EM_SEPARACAO")
+    ]);
+    console.log("=== Operacoes dos 3 clientes finalizadas ===");
+    return;
+  }
+
+  console.log("Uso:");
+  console.log("  node client.js status");
+  console.log("  node client.js listar");
+  console.log('  node client.js criar "Lucas" "SSD NVMe" 2');
+  console.log("  node client.js atualizar 1 CONFIRMADO 3");
+  console.log("  node client.js excluir 1");
+  console.log("  node client.js concorrente 5");
+  console.log("  node client.js multiplos");
 }
 
-// Executa o comando e trata falhas inesperadas no terminal
 executarComando().catch((err) => {
   console.error("Erro no cliente:", err.message);
   process.exit(1);

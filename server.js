@@ -1,19 +1,24 @@
-
-
 const http = require("http"); // vai cuidar das requisições REST dos clientes
 const net = require("net"); // comunicação via sockets entre servidores
-const fs = require("fs"); // ler e gravar bd
-
+const { DatabaseSync } = require("node:sqlite"); // banco SQLite nativo do Node.js (1 banco por no)
 
 // função para percorrer cada argumento que começa com -- tira o
 //  -- e divide no sinal de =  (id = 2 --> separa em chave id e valor 2 )
 // e monta objeto com isso 
 function lerArgs() {
   const args = {};
-  for (const item of process.argv.slice(2)) { // para nao pegar o "node server.js "
+  const argv = process.argv.slice(2); // para nao pegar o "node server.js "
+  for (let i = 0; i < argv.length; i++) {
+    const item = argv[i];
     if (item.startsWith("--")) {
-      const [chave, valor] = item.slice(2).split("=");
-      args[chave] = valor;
+      const semTracos = item.slice(2);
+      if (semTracos.includes("=")) {
+        const [chave, valor] = semTracos.split("=");
+        args[chave] = valor;
+      } else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) {
+        args[semTracos] = argv[i + 1];
+        i++;
+      }
     }
   }
   return args;
@@ -22,7 +27,7 @@ function lerArgs() {
 const args = lerArgs();
 const idDoNo = Number(args.id); // pego o id do args e transforma em numero
 const httpPort = Number(args.httpPort); // pega a porta que passei no terminal e converte pra numero
-const tcpPort = Number(args.tcpPort); // pega a porta que passei no terminal e converte pra numero); //
+const tcpPort = Number(args.tcpPort); // pega a porta que passei no terminal e converte pra numero
 
 // monta a lista de vizinhos a partir de --peers=host:porta,host:porta
 // o orquestrador usa esse mesmo parametro para incluir o monitor de heartbeat
@@ -36,10 +41,9 @@ const nosVizinhos = String(args.peers || "")
   })
   .filter((peer) => peer.host && Number.isFinite(peer.port) && peer.port > 0);
 
-// monta o nome do arquivo do bd do servidor ex: id = 1 --> pedidos_node_1.json
-const arquivoBanco = `pedidos_node_${idDoNo}.json`;
-
-
+// monta o nome do arquivo do bd SQLite do servidor ex: id = 1 --> banco_no_1.sqlite
+const arquivoBanco = `banco_no_${idDoNo}.sqlite`;
+const db = new DatabaseSync(arquivoBanco);
 
 let pedidos = []; //array de pedidos do servidor 
 let proximoIdPedido = 1; // prox num de um pedido,pra n repetir ids
@@ -48,45 +52,85 @@ let eleicaoEmAndamento = false; // toggle bool de eleiçoes
 let timestampUltimoHeartbeat = Date.now(); //guarda o horario atual em ms
 let filaEscrita = Promise.resolve(); // começa com promessa já escrita e serve como fila de espera
 
+// Normaliza registros vindos da tabela pedidos do SQLite
+function mapearLinhaParaPedido(linha) {
+  return {
+    id: Number(linha.id),
+    cliente: linha.cliente,
+    item: linha.item,
+    quantidade: Number(linha.quantidade),
+    status: linha.status,
+    criadoEm: linha.criado_em || linha.criadoEm || null,
+    atualizadoEm: linha.atualizado_em || linha.atualizadoEm || null
+  };
+}
 
+// Garante que proximoIdPedido fique sempre acima do maior ID ja existente
+function recalcularProximoIdPedido() {
+  const maiorId = pedidos.reduce((max, p) => Math.max(max, Number(p.id) || 0), 0);
+  if (maiorId + 1 > proximoIdPedido) {
+    proximoIdPedido = maiorId + 1;
+  }
+}
 
-function salvarBanco() {  // cria ou sobrescreve o arquivo do banco 
+// Cria a tabela pedidos no banco SQLite deste no caso ainda nao exista
+function inicializarTabelaBanco() {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS pedidos (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cliente TEXT NOT NULL,
+      item TEXT NOT NULL,
+      quantidade INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'CRIADO',
+      criado_em TEXT NOT NULL,
+      atualizado_em TEXT
+    );
+  `);
+}
 
-  fs.writeFileSync(
-    arquivoBanco,
-    // transforma o objeto js  (pedidos e o proximo id) em texto json
-    JSON.stringify({ pedidos, proximoIdPedido }, null, 2),
-    // null -> pra n filtrar ou alterar nada e 2 é espaço de recuo
-    "utf8"
+function salvarBanco() {  // cria ou sobrescreve os dados na tabela do banco SQLite
+  db.exec("BEGIN");
+  try {
+    db.prepare("DELETE FROM pedidos").run();
+    const inserir = db.prepare(`
+      INSERT INTO pedidos (id, cliente, item, quantidade, status, criado_em, atualizado_em)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const p of pedidos) {
+      inserir.run(
+        p.id,
+        p.cliente,
+        p.item,
+        p.quantidade,
+        p.status,
+        p.criadoEm || new Date().toISOString(),
+        p.atualizadoEm || null
+      );
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+function carregarBanco() {
+  inicializarTabelaBanco();
+
+  // olha se ja existem registros no banco banco_no_<id>.sqlite
+  // se existir quer dizer que o servidor ja tem dados de antes
+  // vamos ler com SELECT e recuperar os pedidos e o proximo id de pedido
+  const linhas = db.prepare("SELECT * FROM pedidos ORDER BY id ASC").all();
+  pedidos = linhas.map(mapearLinhaParaPedido);
+  recalcularProximoIdPedido();
+
+  console.log(
+    `[No ${idDoNo}] Banco SQLite ${arquivoBanco} carregado (${pedidos.length} pedido(s), proximoIdPedido=${proximoIdPedido}).`
   );
 }
 
-
-function carregarBanco() {
-  if (fs.existsSync(arquivoBanco)) { // olha se ja existe o bd pedidos_node <id>.json
-
-    // se existir quer dizer que o servidorja foi tem dados de antes 
-    // vamos ler ele com o fs.readFileSync e transformar o json em objeto com o parse
-    // recuperando os pedidos e o proximo id de de pedido
-
-    //abre o arquivo do banco e le o texto 
-    const conteudo = fs.readFileSync(arquivoBanco, "utf8");
-    // pega o json de conteudo e transforma em obj js 
-    const dados = JSON.parse(conteudo);
-
-    // ve se a prop pedidos é array e se for recebe ,se n recebe array vazio
-    pedidos = Array.isArray(dados.pedidos) ? dados.pedidos : [];
-
-    // recupera o numero do proximo pedido
-    proximoIdPedido = Number(dados.proximoId) || 1;
-    console.log(`[No ${idDoNo}] Banco carregado com ${pedidos.length} pedido(s).`);
-
-    // se n existir ele cria um com a funcao de salvar banco
-  } else {
-    salvarBanco();
-    console.log(`[No ${idDoNo}] Novo banco criado em ${arquivoBanco}.`);
-  }
-}
+carregarBanco();
 
 function executarNaFilaDeEscrita(fn) {
 
@@ -150,9 +194,12 @@ async function replicarEstadoParaSeguidores() {
 async function iniciarEleicao() {
   if (eleicaoEmAndamento) return;
 
+  const liderAnterior = idDoLiderAtual;
   // retornar estado de eleicao true pra nao ter mais de uma nunca
   eleicaoEmAndamento = true;
-  console.log(`[No ${idDoNo}] Iniciando eleicao de lider...`);
+  console.log(
+    `[No ${idDoNo}] Eleicao Bully iniciada (lider anterior: ${liderAnterior ?? "nenhum"}).`
+  );
 
   // ainda nao sabe se tem algum no com id maior que esse
   let algumMaiorRespondeu = false;
@@ -172,7 +219,7 @@ async function iniciarEleicao() {
   if (!algumMaiorRespondeu) {
     idDoLiderAtual = idDoNo;
     eleicaoEmAndamento = false; // eleicao acabou 
-    console.log(`[No ${idDoNo}] Assumi a lideranca.`);
+    console.log(`[No ${idDoNo}] Eleito lider do cluster (idDoLiderAtual=${idDoNo}).`);
     //avisa todo mundo que ele foi eleito 
     await broadcastTcp({
       tipo: "VITORIA",
@@ -280,29 +327,33 @@ const servidorTcp = net.createServer((socket) => {
         idDoLiderAtual = msg.liderId;
         eleicaoEmAndamento = false;
         timestampUltimoHeartbeat = Date.now();
-        console.log(`[No ${idDoNo}] Novo lider reconhecido: No ${idDoLiderAtual}.`);
+        console.log(`[No ${idDoNo}] Lideranca reconhecida: No ${idDoLiderAtual}.`);
 
         // se a lista de pedidos do obj msg enviado pelo lider for um array e tiver pelo menos 1 item
         // e se esse no tiver uma lista vazia -> pegamos os pedidos do lider  
         if (Array.isArray(msg.pedidos) && msg.pedidos.length > 0 && pedidos.length === 0) {
 
-          pedidos = msg.pedidos;
+          pedidos = msg.pedidos.map(mapearLinhaParaPedido);
           // atualiza o proximo id de pedido e caso nao venha calcula manual
           proximoIdPedido = Number(msg.proximoId) || pedidos.length + 1;
+          recalcularProximoIdPedido();
           salvarBanco();
         }
 
         // Lider mandou o estado oficial dos pedidos 
       } else if (msg.tipo === "SYNC") {
-        idDoLiderAtual = msg.liderId; // atualizamos o lider nesse nó 
+        idDoLiderAtual = msg.liderId ?? msg.idDoLiderAtual; // atualizamos o lider nesse nó 
         timestampUltimoHeartbeat = Date.now();
 
         // atualizamos os pedidos e o proximo num 
-        pedidos = Array.isArray(msg.pedidos) ? msg.pedidos : [];
-        proximoIdPedido = Number(msg.proximoId) || 1;
+        pedidos = Array.isArray(msg.pedidos) ? msg.pedidos.map(mapearLinhaParaPedido) : [];
+        proximoIdPedido = Number(msg.proximoId ?? msg.proximoIdPedido) || 1;
+        recalcularProximoIdPedido();
         salvarBanco();
 
-        console.log(`[No ${idDoNo}] Sincronizado com lider No ${idDoLiderAtual} (${pedidos.length} pedido(s)).`);
+        console.log(
+          `[No ${idDoNo}] Estado sincronizado com lider No ${idDoLiderAtual} em ${arquivoBanco} (${pedidos.length} pedido(s), proximoIdPedido=${proximoIdPedido}).`
+        );
 
         // um no novo entrou ou voltou a ficar online e pediu o estado atual 
       } else if (msg.tipo === "PEDIR_SYNC") {
@@ -346,12 +397,15 @@ function buscarEstadoAoIniciar() {
           // pego o json e transformo em obj js msg
           const msg = JSON.parse(linha);
           if (msg.tipo === "SYNC" && Array.isArray(msg.pedidos)) {
-            idDoLiderAtual = msg.liderId;
+            idDoLiderAtual = msg.liderId ?? msg.idDoLiderAtual;
             timestampUltimoHeartbeat = Date.now();
-            pedidos = msg.pedidos;
-            proximoIdPedido = Number(msg.proximoId) || 1;
+            pedidos = msg.pedidos.map(mapearLinhaParaPedido);
+            proximoIdPedido = Number(msg.proximoId ?? msg.proximoIdPedido) || 1;
+            recalcularProximoIdPedido();
             salvarBanco();
-            console.log(`[No ${idDoNo}] Recuperacao concluida via No ${idDoLiderAtual}.`);
+            console.log(
+              `[No ${idDoNo}] Resync inicial concluido via No ${idDoLiderAtual} em ${arquivoBanco} (${pedidos.length} pedido(s)).`
+            );
           }
         } catch (_) { }
       }
@@ -374,7 +428,9 @@ setInterval(async () => { // a cada 1s lider avisa que ta funcional
     // se foi mais de 3s avisa que o lider morreu 
     // e solicita eleição
     if (semSinalHaMs > 3000) {
-      console.log(`[No ${idDoNo}] Sem heartbeat do lider (${semSinalHaMs}ms).`);
+      console.log(
+        `[No ${idDoNo}] Timeout de heartbeat (${semSinalHaMs}ms sem sinal do lider No ${idDoLiderAtual ?? "?"}); disparando eleicao.`
+      );
       iniciarEleicao();
     }
   }
@@ -446,7 +502,8 @@ const servidorHttp = http.createServer(async (req, res) => {
       eleicaoEmAndamento,
       ehLider: idDoLiderAtual === idDoNo,
       totalPedidos: pedidos.length,
-      proximoIdPedido
+      proximoIdPedido,
+      bancoLocal: arquivoBanco
     });
   }
 
@@ -486,16 +543,19 @@ const servidorHttp = http.createServer(async (req, res) => {
       // monta novo pedido e coloca ele na fila  
       let novoPedido;
       await executarNaFilaDeEscrita(async () => {
+        const idGerado = proximoIdPedido++; // gera o id e ja avanca proximoIdPedido para o proximo pedido
         novoPedido = {
-          id: proximoIdPedido++,
+          id: idGerado,
           cliente,
           item,
           quantidade,
           status: "CRIADO",
-          criadoEm: new Date().toISOString()
+          criadoEm: new Date().toISOString(),
+          atualizadoEm: null
         };
         // adiciona nos pedidos e salva no banco
         pedidos.push(novoPedido);
+        recalcularProximoIdPedido();
         salvarBanco();
         // sicroniza com os nos seguidores 
         await replicarEstadoParaSeguidores();
@@ -568,6 +628,7 @@ const servidorHttp = http.createServer(async (req, res) => {
 
         // substitui o item antigo pelo novo 
         pedidos[indice] = pedidoAtualizado;
+        recalcularProximoIdPedido();
         salvarBanco();
         await replicarEstadoParaSeguidores();
       });
@@ -612,6 +673,7 @@ const servidorHttp = http.createServer(async (req, res) => {
       }
 
       [pedidoRemovido] = pedidos.splice(indice, 1);
+      recalcularProximoIdPedido();
       salvarBanco();
       await replicarEstadoParaSeguidores();
     });
@@ -645,4 +707,3 @@ servidorTcp.listen(tcpPort, "0.0.0.0", () => {
     }, 300);
   });
 });
-
