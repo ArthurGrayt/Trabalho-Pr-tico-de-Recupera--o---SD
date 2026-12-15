@@ -27,3 +27,7 @@ Para abrir um segundo cliente simultâneo, abra outro terminal e rode o mesmo co
 ```bash
 node --no-warnings -e 'const { DatabaseSync } = require("node:sqlite"); for (const id of [1, 2, 3]) { console.log("NO " + id + ":", new DatabaseSync("banco_no_" + id + ".sqlite").prepare("SELECT * FROM pedidos ORDER BY id").all()); }'
 ```
+
+
+
+EXTENSÃO PARA BAIXAR : SQLITE VIEWER
