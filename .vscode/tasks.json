@@ -10,8 +10,9 @@
       "type": "shell",
       // Binario do Node.js que sera executado
       "command": "node",
-      // Argumentos passados para o server.js do No 1
+      // Argumentos passados para o Node.js e para o server.js do No 1
       "args": [
+        "--no-warnings",
         "server.js",
         "--id=1",
         "--httpPort=3001",
@@ -20,15 +21,38 @@
       ],
       // Indica ao VS Code que o servidor fica rodando continuamente em segundo plano
       "isBackground": true,
-      // Desativa parser de erros de compilacao para nao travar o status da task
-      "problemMatcher": [],
+      // Avisa ao VS Code quando o No 1 terminou de subir para liberar o proximo terminal na sequencia
+      "problemMatcher": [
+        {
+          // Padrao vazio obrigatorio pelo schema do VS Code para problemMatcher customizado
+          "pattern": [
+            {
+              "regexp": "^$",
+              "file": 1,
+              "location": 2,
+              "message": 3
+            }
+          ],
+          // Monitora a saida do servidor para saber exatamente quando ele ficou pronto
+          "background": {
+            // Considera a inicializacao ativa assim que a task comeca
+            "activeOnStart": true,
+            // Texto que marca o inicio da subida do no
+            "beginsPattern": "Escutando TCP interno",
+            // Texto que confirma que a API HTTP ja esta pronta e libera o proximo no
+            "endsPattern": "API HTTP rodando"
+          }
+        }
+      ],
       // Configura como o terminal integrado sera exibido
       "presentation": {
+        // Oculta a linha "Executing task: ..." para manter o log limpo
+        "echo": false,
         // Sempre mostra o painel de terminal ao iniciar
         "reveal": "always",
         // Cria um terminal dedicado exclusivo para este no
         "panel": "dedicated",
-        // Agrupa os 3 nos lado a lado (split) no mesmo painel de terminal
+        // Agrupa os terminais divididos lado a lado (split) no mesmo painel
         "group": "cluster",
         // Limpa o terminal antes de iniciar o servidor
         "clear": true
@@ -41,8 +65,9 @@
       "type": "shell",
       // Binario do Node.js que sera executado
       "command": "node",
-      // Argumentos passados para o server.js do No 2
+      // Argumentos passados para o Node.js e para o server.js do No 2
       "args": [
+        "--no-warnings",
         "server.js",
         "--id=2",
         "--httpPort=3002",
@@ -51,15 +76,38 @@
       ],
       // Indica ao VS Code que o servidor fica rodando continuamente em segundo plano
       "isBackground": true,
-      // Desativa parser de erros de compilacao
-      "problemMatcher": [],
+      // Avisa ao VS Code quando o No 2 terminou de subir para liberar o proximo terminal na sequencia
+      "problemMatcher": [
+        {
+          // Padrao vazio obrigatorio pelo schema do VS Code para problemMatcher customizado
+          "pattern": [
+            {
+              "regexp": "^$",
+              "file": 1,
+              "location": 2,
+              "message": 3
+            }
+          ],
+          // Monitora a saida do servidor para saber exatamente quando ele ficou pronto
+          "background": {
+            // Considera a inicializacao ativa assim que a task comeca
+            "activeOnStart": true,
+            // Texto que marca o inicio da subida do no
+            "beginsPattern": "Escutando TCP interno",
+            // Texto que confirma que a API HTTP ja esta pronta e libera o proximo no
+            "endsPattern": "API HTTP rodando"
+          }
+        }
+      ],
       // Configura como o terminal integrado sera exibido
       "presentation": {
+        // Oculta a linha "Executing task: ..." para manter o log limpo
+        "echo": false,
         // Sempre mostra o painel de terminal ao iniciar
         "reveal": "always",
         // Cria um terminal dedicado exclusivo para este no
         "panel": "dedicated",
-        // Agrupa junto com os outros nos lado a lado (split)
+        // Agrupa junto com os outros terminais lado a lado (split)
         "group": "cluster",
         // Limpa o terminal antes de iniciar o servidor
         "clear": true
@@ -72,8 +120,9 @@
       "type": "shell",
       // Binario do Node.js que sera executado
       "command": "node",
-      // Argumentos passados para o server.js do No 3
+      // Argumentos passados para o Node.js e para o server.js do No 3
       "args": [
+        "--no-warnings",
         "server.js",
         "--id=3",
         "--httpPort=3003",
@@ -82,48 +131,89 @@
       ],
       // Indica ao VS Code que o servidor fica rodando continuamente em segundo plano
       "isBackground": true,
-      // Desativa parser de erros de compilacao
-      "problemMatcher": [],
+      // Avisa ao VS Code quando o No 3 terminou de subir para liberar o 4o terminal (Loja)
+      "problemMatcher": [
+        {
+          // Padrao vazio obrigatorio pelo schema do VS Code para problemMatcher customizado
+          "pattern": [
+            {
+              "regexp": "^$",
+              "file": 1,
+              "location": 2,
+              "message": 3
+            }
+          ],
+          // Monitora a saida do servidor para saber exatamente quando ele ficou pronto
+          "background": {
+            // Considera a inicializacao ativa assim que a task comeca
+            "activeOnStart": true,
+            // Texto que marca o inicio da subida do no
+            "beginsPattern": "Escutando TCP interno",
+            // Texto que confirma que a API HTTP ja esta pronta e libera o 4o terminal
+            "endsPattern": "API HTTP rodando"
+          }
+        }
+      ],
       // Configura como o terminal integrado sera exibido
       "presentation": {
+        // Oculta a linha "Executing task: ..." para manter o log limpo
+        "echo": false,
         // Sempre mostra o painel de terminal ao iniciar
         "reveal": "always",
         // Cria um terminal dedicado exclusivo para este no
         "panel": "dedicated",
-        // Agrupa junto com os outros nos lado a lado (split)
+        // Agrupa junto com os outros terminais lado a lado (split)
         "group": "cluster",
         // Limpa o terminal antes de iniciar o servidor
         "clear": true
       }
     },
     {
-      // Nome exibido no 4o terminal livre para executar comandos do client.js
-      "label": "Cliente (Terminal Livre)",
-      // Executa um shell interativo diretamente no terminal do VS Code
+      // Nome exibido no 4o terminal que abre diretamente o menu interativo da Loja Distribuida
+      "label": "Loja Distribuida (Cliente)",
+      // Executa o comando diretamente no shell (funciona no Codespaces Linux, Windows e macOS)
       "type": "shell",
-      // Comando padrao para ambientes Linux/GitHub Codespaces (abre bash interativo)
-      "command": "bash",
-      // Sobrescreve o comando no Windows para abrir o PowerShell interativo
-      "windows": {
-        "command": "powershell"
-      },
-      // Sobrescreve o comando no macOS para abrir o zsh interativo
-      "osx": {
-        "command": "zsh"
-      },
-      // Mantem o terminal interativo aberto em segundo plano sem encerrar a task
+      // Binario do Node.js que sera executado
+      "command": "node",
+      // Inicia o client.js sem warnings para abrir o menu interativo da loja
+      "args": [
+        "--no-warnings",
+        "client.js"
+      ],
+      // Mantem o menu interativo aberto em segundo plano sem encerrar a task
       "isBackground": true,
-      // Desativa parser de erros de compilacao
-      "problemMatcher": [],
+      // Avisa ao VS Code quando o menu da loja apareceu para liberar o proximo terminal na sequencia
+      "problemMatcher": [
+        {
+          // Padrao vazio obrigatorio pelo schema do VS Code para problemMatcher customizado
+          "pattern": [
+            {
+              "regexp": "^$",
+              "file": 1,
+              "location": 2,
+              "message": 3
+            }
+          ],
+          // Monitora a exibicao do menu da loja para seguir para os proximos terminais
+          "background": {
+            // Considera a inicializacao ativa assim que a task comeca
+            "activeOnStart": true,
+            // Texto do cabecalho do menu
+            "beginsPattern": "LOJA DISTRIBUIDA",
+            // Texto do prompt que confirma que o menu ja esta pronto
+            "endsPattern": "Escolha uma opcao"
+          }
+        }
+      ],
       // Configura a exibicao do 4o terminal
       "presentation": {
-        // Nao imprime o comando de abertura do shell para deixar o terminal limpo
+        // Oculta a linha "Executing task: ..." para deixar o menu limpo
         "echo": false,
         // Sempre mostra o painel de terminal ao iniciar
         "reveal": "always",
-        // Coloca o cursor focado neste terminal, pronto para digitar comandos
+        // Coloca o cursor focado no menu da loja, pronto para escolher uma opcao
         "focus": true,
-        // Cria um terminal dedicado exclusivo para o cliente
+        // Cria um terminal dedicado exclusivo para o cliente da loja
         "panel": "dedicated",
         // Agrupa o 4o terminal dividido lado a lado junto com os 3 nos
         "group": "cluster",
@@ -132,17 +222,17 @@
       }
     },
     {
-      // Tarefa composta principal que inicia os 3 nos e o 4o terminal simultaneamente
-      "label": "Iniciar Cluster (3 Nos + Cliente)",
-      // Lista das 4 tarefas que serao disparadas juntas
+      // Tarefa composta principal que posiciona os terminais na ordem visual: No 1 | No 2 | No 3 | Loja
+      "label": "Iniciar Cluster (3 Nos + Loja)",
+      // O VS Code insere cada novo split logo a direita do 1o terminal (pilha), por isso a ordem de abertura e: No 1 -> Loja -> No 3 -> No 2
       "dependsOn": [
         "No 1 (HTTP 3001 / TCP 4001)",
-        "No 2 (HTTP 3002 / TCP 4002)",
+        "Loja Distribuida (Cliente)",
         "No 3 (HTTP 3003 / TCP 4003)",
-        "Cliente (Terminal Livre)"
+        "No 2 (HTTP 3002 / TCP 4002)"
       ],
-      // Executa todas as tarefas em paralelo (ao mesmo tempo)
-      "dependsOrder": "parallel",
+      // Executa em sequencia: so abre o proximo terminal depois que o anterior confirmar "API HTTP rodando"
+      "dependsOrder": "sequence",
       // Define esta tarefa como atalho padrao de build (Ctrl + Shift + B)
       "group": {
         "kind": "build",

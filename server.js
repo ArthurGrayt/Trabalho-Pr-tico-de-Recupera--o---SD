@@ -5,20 +5,15 @@ const { DatabaseSync } = require("node:sqlite"); // banco SQLite nativo do Node.
 // função para percorrer cada argumento que começa com -- tira o
 //  -- e divide no sinal de =  (id = 2 --> separa em chave id e valor 2 )
 // e monta objeto com isso 
+// função para percorrer cada argumento que começa com -- tira o
+//  -- e divide no sinal de =  (id = 2 --> separa em chave id e valor 2 )
+// e monta objeto com isso 
 function lerArgs() {
   const args = {};
-  const argv = process.argv.slice(2); // para nao pegar o "node server.js "
-  for (let i = 0; i < argv.length; i++) {
-    const item = argv[i];
+  for (const item of process.argv.slice(2)) { // para nao pegar o "node server.js "
     if (item.startsWith("--")) {
-      const semTracos = item.slice(2);
-      if (semTracos.includes("=")) {
-        const [chave, valor] = semTracos.split("=");
-        args[chave] = valor;
-      } else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) {
-        args[semTracos] = argv[i + 1];
-        i++;
-      }
+      const [chave, valor] = item.slice(2).split("=");
+      args[chave] = valor;
     }
   }
   return args;
@@ -43,7 +38,7 @@ const nosVizinhos = String(args.peers || "")
 
 // monta o nome do arquivo do bd SQLite do servidor ex: id = 1 --> banco_no_1.sqlite
 const arquivoBanco = `banco_no_${idDoNo}.sqlite`;
-const db = new DatabaseSync(arquivoBanco);
+const db = new DatabaseSync(arquivoBanco); // abre (ou cria) a conexao sincrona com o arquivo SQLite deste no
 
 let pedidos = []; //array de pedidos do servidor 
 let proximoIdPedido = 1; // prox num de um pedido,pra n repetir ids
@@ -56,6 +51,7 @@ const nosInativos = new Set(); // evita repetir o log de no inativo a cada segun
 
 // Normaliza registros vindos da tabela pedidos do SQLite
 function mapearLinhaParaPedido(linha) {
+  // converte colunas snake_case do SQLite (criado_em/atualizado_em) para o padrao camelCase usado na API
   return {
     id: Number(linha.id),
     cliente: linha.cliente,
@@ -69,7 +65,9 @@ function mapearLinhaParaPedido(linha) {
 
 // Garante que proximoIdPedido fique sempre acima do maior ID ja existente
 function recalcularProximoIdPedido() {
+  // percorre a lista para encontrar o maior id atual
   const maiorId = pedidos.reduce((max, p) => Math.max(max, Number(p.id) || 0), 0);
+  // se o maior id + 1 ultrapassar o contador, atualiza proximoIdPedido
   if (maiorId + 1 > proximoIdPedido) {
     proximoIdPedido = maiorId + 1;
   }
@@ -77,6 +75,7 @@ function recalcularProximoIdPedido() {
 
 // Migration idempotente: garante a tabela pedidos no banco SQLite deste no
 function rodarMigration() {
+  // executa o DDL diretamente no banco para criar a tabela caso ainda nao exista
   db.exec(`
     CREATE TABLE IF NOT EXISTS pedidos (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -91,15 +90,17 @@ function rodarMigration() {
 }
 
 function salvarBanco() {  // cria ou sobrescreve os dados na tabela do banco SQLite
-  rodarMigration();
-  db.exec("BEGIN");
+  rodarMigration(); // garante que a tabela exista antes de iniciar a gravacao
+  db.exec("BEGIN"); // inicia uma transacao para gravar tudo de forma atomica
   try {
-    db.prepare("DELETE FROM pedidos").run();
+    db.prepare("DELETE FROM pedidos").run(); // limpa o estado antigo para espelhar a lista atual
+    // prepara a query parametrizada (previne SQL injection e melhora performance no loop)
     const inserir = db.prepare(`
       INSERT INTO pedidos (id, cliente, item, quantidade, status, criado_em, atualizado_em)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
 
+    // regrava cada pedido da memoria na tabela pedidos
     for (const p of pedidos) {
       inserir.run(
         p.id,
@@ -111,29 +112,29 @@ function salvarBanco() {  // cria ou sobrescreve os dados na tabela do banco SQL
         p.atualizadoEm || null
       );
     }
-    db.exec("COMMIT");
+    db.exec("COMMIT"); // confirma todas as alteracoes no disco
   } catch (err) {
-    db.exec("ROLLBACK");
+    db.exec("ROLLBACK"); // desfaz tudo caso ocorra algum erro no meio da gravacao
     throw err;
   }
 }
 
 function carregarBanco() {
-  rodarMigration();
+  rodarMigration(); // garante que a tabela exista antes de consultar
 
   // olha se ja existem registros no banco banco_no_<id>.sqlite
   // se existir quer dizer que o servidor ja tem dados de antes
   // vamos ler com SELECT e recuperar os pedidos e o proximo id de pedido
   const linhas = db.prepare("SELECT * FROM pedidos ORDER BY id ASC").all();
-  pedidos = linhas.map(mapearLinhaParaPedido);
-  recalcularProximoIdPedido();
+  pedidos = linhas.map(mapearLinhaParaPedido); // normaliza cada linha retornada do SQLite
+  recalcularProximoIdPedido(); // ajusta o contador para nao colidir com IDs carregados
 
   console.log(
     `[No ${idDoNo}] Banco SQLite ${arquivoBanco} carregado (${pedidos.length} pedido(s), proximoIdPedido=${proximoIdPedido}).`
   );
 }
 
-carregarBanco();
+carregarBanco(); // carrega os dados persistidos assim que o processo sobe
 
 function executarNaFilaDeEscrita(fn) {
 
@@ -317,9 +318,11 @@ const servidorTcp = net.createServer((socket) => {
 
       // qualquer no avisa que ta vivo via heartbeat
       if (msg.tipo === "HEARTBEAT") {
+        // identifica qual no enviou o sinal e registra o horario atual
         const remetente = msg.de ?? msg.liderId;
         if (remetente !== undefined && remetente !== null) {
           ultimoHeartbeatPorNo[remetente] = Date.now();
+          // se o no estava marcado como inativo, remove do Set e registra o retorno
           if (nosInativos.has(remetente)) {
             nosInativos.delete(remetente);
             console.log(`[No ${idDoNo}] No ${remetente} voltou a ficar ATIVO.`);
@@ -421,6 +424,11 @@ function buscarEstadoAoIniciar() {
             console.log(
               `[No ${idDoNo}] Resync inicial concluido via No ${idDoLiderAtual} em ${arquivoBanco} (${pedidos.length} pedido(s)).`
             );
+            // Regra do algoritmo Bully: se este no tem ID maior que o lider atual, assume a lideranca apos sincronizar
+            if (idDoLiderAtual !== null && idDoNo > idDoLiderAtual) {
+              // Dispara eleicao Bully ja com o banco local atualizado para nao perder pedidos
+              iniciarEleicao();
+            }
           }
         } catch (_) { }
       }
@@ -587,6 +595,10 @@ const servidorHttp = http.createServer(async (req, res) => {
         salvarBanco();
         // sicroniza com os nos seguidores 
         await replicarEstadoParaSeguidores();
+        // registra no log do lider que o pedido foi criado e replicado via SYNC
+        console.log(
+          `[No ${idDoNo}] Lider criou pedido #${novoPedido.id} (${cliente} - ${item} x${quantidade}) e replicou via SYNC.`
+        );
       });
 
       return responderJson(res, 201, {
@@ -659,6 +671,10 @@ const servidorHttp = http.createServer(async (req, res) => {
         recalcularProximoIdPedido();
         salvarBanco();
         await replicarEstadoParaSeguidores();
+        // registra no log do lider que o pedido foi atualizado e replicado via SYNC
+        console.log(
+          `[No ${idDoNo}] Lider atualizou pedido #${pedidoAtualizado.id} (status=${pedidoAtualizado.status}, qtd=${pedidoAtualizado.quantidade}) e replicou via SYNC.`
+        );
       });
 
       //verifica se o pedido nao existia 
@@ -682,6 +698,7 @@ const servidorHttp = http.createServer(async (req, res) => {
     }
   }
 
+  // rota para remover um pedido pelo ID (somente o lider pode excluir)
   if (metodo === "DELETE" && matchPedido) {
     if (idDoLiderAtual !== idDoNo) {
       return responderJson(res, 409, {
@@ -691,21 +708,27 @@ const servidorHttp = http.createServer(async (req, res) => {
       });
     }
 
-    const idAlvo = Number(matchPedido[1]);
+    const idAlvo = Number(matchPedido[1]); // extrai o ID da URL e converte para numero
     let pedidoRemovido = null;
 
+    // serializa a remocao na fila de escrita do lider
     await executarNaFilaDeEscrita(async () => {
       const indice = pedidos.findIndex((p) => p.id === idAlvo);
-      if (indice === -1) {
+      if (indice === -1) { // se nao encontrou o pedido, sai sem alterar nada
         return;
       }
 
-      [pedidoRemovido] = pedidos.splice(indice, 1);
-      recalcularProximoIdPedido();
-      salvarBanco();
-      await replicarEstadoParaSeguidores();
+      [pedidoRemovido] = pedidos.splice(indice, 1); // remove o pedido do array e guarda o item removido
+      recalcularProximoIdPedido(); // mantem proximoIdPedido consistente
+      salvarBanco(); // persiste a remocao no SQLite local
+      await replicarEstadoParaSeguidores(); // propaga o estado atualizado via SYNC
+      // registra no log do lider que o pedido foi removido e replicado via SYNC
+      console.log(
+        `[No ${idDoNo}] Lider removeu pedido #${pedidoRemovido.id} e replicou via SYNC.`
+      );
     });
 
+    // se nao existia pedido com esse ID, retorna 404
     if (!pedidoRemovido) {
       return responderJson(res, 404, { erro: `Pedido ${idAlvo} nao encontrado.` });
     }
@@ -726,27 +749,33 @@ const servidorHttp = http.createServer(async (req, res) => {
 function encerrarNo(sinal) {
   console.log(`\n[No ${idDoNo}] Interrupcao detectada (${sinal}). Encerrando no...`);
   try {
+    // fecha os servidores de rede e a conexao com o banco SQLite antes de sair
     servidorHttp.close();
     servidorTcp.close();
     db.close();
   } catch (_) {}
   console.log(`[No ${idDoNo}] Servidor e banco ${arquivoBanco} encerrados.`);
-  process.exit(0);
+  process.exit(0); // encerra o processo do Node.js
 }
 
+// registra os ouvintes para interrupcao manual (Ctrl+C) e encerramento pelo sistema
 process.on("SIGINT", () => encerrarNo("SIGINT"));
 process.on("SIGTERM", () => encerrarNo("SIGTERM"));
 
+// sobe primeiro o servidor TCP interno em todas as interfaces de rede
 servidorTcp.listen(tcpPort, "0.0.0.0", () => {
   console.log(`[No ${idDoNo}] Escutando TCP interno na porta ${tcpPort}`);
 
+  // em seguida sobe a API REST HTTP para atender os clientes
   servidorHttp.listen(httpPort, "0.0.0.0", () => {
     console.log(`[No ${idDoNo}] API HTTP rodando em http://localhost:${httpPort}`);
-    buscarEstadoAoIniciar();
+    buscarEstadoAoIniciar(); // tenta sincronizar com um lider ja ativo antes de iniciar eleicao
     setTimeout(() => {
-      if (idDoLiderAtual === null) {
+      // Aguarda 1500ms para os demais nos terminarem de subir em paralelo
+      // Dispara a eleicao Bully se nao houver lider ou se este no tiver ID maior que o lider atual
+      if (idDoLiderAtual === null || idDoNo > idDoLiderAtual) {
         iniciarEleicao();
       }
-    }, 300);
+    }, 1500);
   });
 });
